@@ -12,7 +12,7 @@ import { createDatadogProxy } from './tools/proxy.js';
 import { initVizRuntime } from './viz/index.js';
 import { makeConnectionBuilder } from '#shared/url';
 
-const PLUGIN_VERSION = '0.7.22';
+const PLUGIN_VERSION = '0.7.23';
 const PLUGIN_ID = 'pi-plugin';
 const MCP_FILE = 'datadog.json';
 const MCP_ENABLED_TOOLSETS = 'core,visualizations';
@@ -52,7 +52,12 @@ export default function activate(pi: ExtensionAPI): void {
     defaultToolsets: MCP_ENABLED_TOOLSETS,
   });
   const deps = { connections };
-  const viz = initVizRuntime(pi);
+  const viz = initVizRuntime(pi, {
+    resolveConnection: async (signal) => {
+      const { client, profile, identity } = await connections.connection(signal);
+      return { client, domain: profile.domain, orgUuid: identity.orgUuid };
+    },
+  });
   connections.onReset = () => viz.reset();
   connections.onSelection = (profileId) => {
     pi.appendEntry(SELECTION_ENTRY, { profileId });

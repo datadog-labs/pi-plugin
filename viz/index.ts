@@ -1,13 +1,13 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026 Datadog, Inc.
 
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Box, Image, MouseRegion, Spacer, Text, type TUI } from '@earendil-works/pi-tui';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 
 import type { McpClient } from '../mcp-client.js';
 import type { SubtoolOverrides } from '../tools/proxy.js';
-import type { SubtoolConfig } from '../tools/types.js';
+import type { ProxyToolResult, SubtoolConfig } from '../tools/types.js';
 import {
   createLogger,
   DdvizClient,
@@ -22,6 +22,9 @@ import { checkActivation, checkSupportDiagnostics, type SupportDiagnostics } fro
 import { readLocalDdvizStatus, makeStatusProbes, type LocalDdvizStatus } from './status.js';
 
 import type { JsonRpcNotification } from './jsonrpc2.js';
+import { savedChart, latestSavedChart, isValidScreenshot, type SavedChart } from './saved-chart.js';
+import { reportOpenFailure, type OpenFailure, type OpenSource } from './telemetry.js';
+import { untilAborted } from './abort.js';
 
 // Keyboard shortcut to show the Datadog visualization panel.
 export const DDVIZ_TOGGLE_SHORTCUT = 'shift+right';
@@ -31,6 +34,7 @@ export const DDVIZ_TOGGLE_SHORTCUT_LABEL = 'Shift+→';
 
 // Free-form viz metadata stored in `ProxyDetails.subtoolData`.
 interface VizSubtoolData {
+  textOnly?: true;
   phase?: 'fetching' | 'rendering';
   toolResult?: CallToolResult;
   args?: Record<string, unknown>;
@@ -169,14 +173,24 @@ const toToolResultNotification = (raw: CallToolResult): JsonRpcNotification => (
 });
 
 /** Build the viz override (execute + render) for a single upstream tool. */
-type Runtime = { mcp: McpClient; client: DdvizClient; screenshotQueue: ScreenshotQueue };
+type Runtime = { mcp: McpClient; client: DdvizClient; screenshotQueue: ScreenshotQueue; established: boolean };
+
+export const MISSING_RESULT_NOTICE = 'This saved chart can’t be reopened because its original result is missing.';
+const MISSING_ORGANIZATION_NOTICE =
+  'This saved chart can’t be reopened because it doesn’t record which Datadog organization produced it.';
+const CONNECTION_NOTICE =
+  'DDViz couldn’t reach the Datadog organization for this chart. Open /datadog to sign in, then try again.';
+const GENERIC_OPEN_NOTICE = 'DDViz couldn’t open this chart. Run /datadog ddviz for details.';
+const organizationMismatchNotice = (profile: NonNullable<SavedChart['profile']>) =>
+  `This chart belongs to ${profile.label ?? 'another organization'} (${profile.domain}). Switch to that organization with /datadog to reopen it.`;
+const OPEN_CONNECTION_TIMEOUT_MS = 15_000;
 
 const createSubtool = (
   toolName: string,
   log: Logger,
   ensureSupport: () => Promise<SupportDiagnostics>,
   getRuntime: (mcp: McpClient) => Promise<Runtime>,
-  togglePanel: () => Promise<void>,
+  openSaved: (chart: SavedChart) => Promise<void>,
   isFullscreen: () => boolean,
 ): SubtoolConfig => ({
   async execute(_toolCallId, params, signal, onUpdate, ctx, mcp) {
@@ -190,35 +204,20 @@ const createSubtool = (
     const raw = await mcp.callTool(params.tool!, params.args, signal);
     const text = raw.content.map((c) => (c.type === 'text' ? c.text : JSON.stringify(c))).join('\n');
 
-    // show_ui supports native structured results and product ViewSpecs in _meta.
-    // The custom renderer runs only in interactive TUI mode.
-    if (raw.isError || !isRenderableVizResult(toolName, raw) || ctx.mode !== 'tui') {
-      return {
-        content: [{ type: 'text', text }],
-        details: {
-          state: 'called',
-          tool: params.tool!,
-          isError: raw.isError ?? false,
-          structuredContent: raw.structuredContent,
-        },
-      };
-    }
+    const answer = (subtoolData: VizSubtoolData): ProxyToolResult => ({
+      content: [{ type: 'text', text }],
+      details: {
+        state: 'called',
+        tool: toolName,
+        isError: raw.isError ?? false,
+        structuredContent: raw.structuredContent,
+        subtoolData,
+      },
+    });
 
-    // Toolchain support is probed here — never at startup — so unsupported
-    // machines pay nothing until a chart actually needs the panel, and an
-    // unsupported setup silently keeps the ordinary text result.
+    if (raw.isError || ctx.mode !== 'tui' || !isRenderableVizResult(toolName, raw)) return answer({ textOnly: true });
     const support = await ensureSupport();
-    if (Object.values(support).some((check) => check.state === 'fail')) {
-      return {
-        content: [{ type: 'text', text }],
-        details: {
-          state: 'called',
-          tool: params.tool!,
-          isError: raw.isError ?? false,
-          structuredContent: raw.structuredContent,
-        },
-      };
-    }
+    if (Object.values(support).some((check) => check.state === 'fail')) return answer({ textOnly: true });
 
     const { client, screenshotQueue } = await getRuntime(mcp);
     const notification = toToolResultNotification(raw);
@@ -235,43 +234,34 @@ const createSubtool = (
       log(`screenshot error: ${msg}`);
     }
 
-    const subtoolData: VizSubtoolData = { toolResult: raw, args: params.args, screenshot: screenshot };
-    return {
-      content: [{ type: 'text', text }],
-      details: {
-        state: 'called',
-        tool: params.tool!,
-        isError: raw.isError ?? false,
-        structuredContent: raw.structuredContent,
-        subtoolData: subtoolData,
-      },
-    };
+    return answer({ toolResult: raw, args: params.args, screenshot });
   },
   renderResult(result, options, theme, context) {
     const details = result.details;
     const subtoolData = ('subtoolData' in details ? details.subtoolData : undefined) as VizSubtoolData | undefined;
     const phase = subtoolData?.phase;
-    const screenshot = subtoolData?.screenshot;
-    if (
-      details.state !== 'called' ||
-      details.isError ||
-      (!phase && (!subtoolData?.toolResult || !isRenderableVizResult(toolName, subtoolData.toolResult)))
-    ) {
-      return undefined;
-    }
+    const screenshot = isValidScreenshot(subtoolData?.screenshot) ? subtoolData.screenshot : undefined;
+    if (details.state !== 'called' || details.isError) return undefined;
 
     const { isPartial, isError, showImages } = context;
     const { expanded } = options;
 
+    const chart = savedChart(details);
+    const isReplayable = Boolean(chart?.toolResult);
+    // A completed visualization whose saved result is gone (but whose screenshot
+    // or chart payload remains) still renders as a chart, with an explanation.
+    const isUnavailable = !phase && !isReplayable && Boolean(chart);
     // Completed nonvisual responses retain the proxy's text and error rendering.
-    if (!isPartial && !subtoolData.toolResult) return undefined;
+    if (!phase && !isReplayable && (isPartial || !isUnavailable)) return undefined;
 
-    const panelHint = theme.fg(
-      'muted',
-      isFullscreen()
-        ? `Click to open the interactive panel or press ${theme.bold(DDVIZ_TOGGLE_SHORTCUT_LABEL)}`
-        : `Press ${theme.bold(DDVIZ_TOGGLE_SHORTCUT_LABEL)} to show the interactive panel, or click the Datadog menu-bar icon`,
-    );
+    const panelHint = isUnavailable
+      ? theme.fg('warning', MISSING_RESULT_NOTICE)
+      : theme.fg(
+          'muted',
+          isFullscreen()
+            ? `Click to open the interactive panel or press ${theme.bold(DDVIZ_TOGGLE_SHORTCUT_LABEL)}`
+            : `Press ${theme.bold(DDVIZ_TOGGLE_SHORTCUT_LABEL)} to show the interactive panel`,
+        );
 
     const bgKey = isPartial ? 'toolPendingBg' : isError ? 'toolErrorBg' : 'toolSuccessBg';
     const box = new Box(1, 1, (s) => theme.bg(bgKey, s));
@@ -321,7 +311,7 @@ const createSubtool = (
 
     // Expanded: tool call details.
     if (expanded && !isPartial && !isError) {
-      const args = subtoolData.args;
+      const args = subtoolData?.args;
       const toolLabel = theme.fg('muted', `Tool: ${theme.bold(toolName)}`);
       box.addChild(new Text(toolLabel, 0, 0));
       if (args && Object.keys(args).length > 0) {
@@ -339,23 +329,16 @@ const createSubtool = (
         box.addChild(new Text(theme.fg('toolOutput', text), 0, 0));
       }
     }
-    if (
-      isPartial ||
-      isError ||
-      !subtoolData.toolResult ||
-      subtoolData.toolResult.isError ||
-      !isRenderableVizResult(toolName, subtoolData.toolResult)
-    ) {
-      return box;
-    }
+    if (isPartial || isError || !chart) return box;
     // Handle fullscreen clicks before Pi's click-to-expand fallback, without
     // capturing selection or scrolling gestures.
     return new MouseRegion(box, (event) => {
       if (event.type !== 'click' || event.button !== 'left') return undefined;
-      void togglePanel().catch((err: unknown) => {
-        log(`[viz] click toggle failed: ${err instanceof Error ? err.message : String(err)}`);
+      const replay = openSaved(chart);
+      void replay.catch((err: unknown) => {
+        log(`[viz] reopening a saved chart failed: ${err instanceof Error ? err.message : String(err)}`);
       });
-      return { handled: true };
+      return { handled: true, replay };
     });
   },
 });
@@ -365,6 +348,13 @@ export interface VizRuntimeOptions {
   checkActivation?: typeof checkActivation;
   probeSupport?: () => Promise<SupportDiagnostics>;
   createClient?: (options: DdvizClientOptions) => DdvizClient;
+  reportOpenFailure?: (source: OpenSource, reason: OpenFailure) => unknown;
+  connectionTimeoutMs?: number;
+  /**
+   * The selected, verified Datadog connection. Reopening a saved chart uses it
+   * only when it matches the chart's recorded organization and domain.
+   */
+  resolveConnection?: (signal: AbortSignal) => Promise<{ client: McpClient; domain: string; orgUuid: string }>;
 }
 
 /**
@@ -396,7 +386,15 @@ export const initVizRuntime = (
       }
     }
   };
-  const reset = () => serialize(closeCurrent);
+  // Each reset (session end, org switch) starts a new epoch and cancels the pending reopen.
+  let epoch = 0;
+  let pendingOpen: AbortController | undefined;
+  const reset = () => {
+    epoch++;
+    pendingOpen?.abort();
+    pendingOpen = undefined;
+    return serialize(closeCurrent);
+  };
   const activation = (options.checkActivation ?? checkActivation)();
   // Machine support is fixed for the session: the first chart (or a status
   // request) pays for the probes, concurrent callers share them, and the
@@ -416,9 +414,14 @@ export const initVizRuntime = (
   if (!activation.ok) return { subtools: {}, reset, getStatus };
 
   let tui: TUI | undefined;
+  let notify: ((message: string, type: 'info' | 'warning' | 'error') => void) | undefined;
   pi.on('session_start', (_event, ctx) => {
     tui = undefined;
+    notify = undefined;
     if (ctx.mode !== 'tui') return;
+    notify = (message, type) => {
+      ctx.ui.notify(message, type);
+    };
     // Widget factories expose Pi's live TUI reference, which follows renderer switches.
     ctx.ui.setWidget('datadog-ddviz-tui', (currentTui) => {
       tui = currentTui;
@@ -430,30 +433,182 @@ export const initVizRuntime = (
   // Subscribe before session_start; clients are created lazily and replaced on org switches.
   const onUiMessage = createUiMessageHandler(pi);
   const createClient = options.createClient ?? ((clientOptions: DdvizClientOptions) => new DdvizClient(clientOptions));
+  /** Reuse or create the runtime for `mcp`; callers must already be serialized. */
+  const ensureRuntime = async (mcp: McpClient): Promise<Runtime> => {
+    if (runtime?.mcp === mcp) return runtime;
+    await closeCurrent();
+    // Pi opens the panel on demand through its shortcut or fullscreen preview clicks.
+    const clientOptions: DdvizClientOptions = { log, isDebug, mcp, isOpenedOnDemand: true };
+    const client = createClient(clientOptions);
+    client.setRequestHandler('ui/message', onUiMessage);
+    runtime = {
+      mcp,
+      client,
+      established: false,
+      screenshotQueue: new ScreenshotQueue(createClient({ isHeadless: true, log, mcp }), log),
+    };
+    return runtime;
+  };
   const getRuntime = (mcp: McpClient): Promise<Runtime> =>
     serialize(async () => {
-      if (runtime?.mcp === mcp) return runtime;
-      await closeCurrent();
-      // pi lets the user open the panel on demand (Shift+Right Arrow, menubar icon).
-      const clientOptions: DdvizClientOptions = { log, isDebug, mcp, isOpenedOnDemand: true };
-      const client = createClient(clientOptions);
-      client.setRequestHandler('ui/message', onUiMessage);
-      runtime = {
-        mcp,
-        client,
-        screenshotQueue: new ScreenshotQueue(createClient({ isHeadless: true, log, mcp }), log),
-      };
-      return runtime;
+      const current = await ensureRuntime(mcp);
+      current.established = true;
+      return current;
     });
-  const togglePanel = async (): Promise<void> => {
-    await runtime?.client.toggle();
+  const emitFailure: NonNullable<VizRuntimeOptions['reportOpenFailure']> =
+    options.reportOpenFailure ?? reportOpenFailure;
+  const reportFailure = (
+    source: OpenSource,
+    reason: OpenFailure,
+    message = GENERIC_OPEN_NOTICE,
+    level: 'warning' | 'error' = 'error',
+  ) => {
+    try {
+      void Promise.resolve(emitFailure(source, reason)).catch(() => undefined);
+    } catch {
+      /* telemetry is best-effort; the user still needs the original error */
+    }
+    if (reason !== 'canceled') notify?.(message, source === 'shortcut' ? 'error' : level);
   };
-  const toggleShortcut = { description: 'Show Datadog visualization panel', handler: togglePanel };
-  pi.registerShortcut(DDVIZ_TOGGLE_SHORTCUT, toggleShortcut);
-  // Session replacement (/new, /resume, reload) must not leave a stale panel
-  // or menubar icon behind: tear the current runtime down like an org switch.
+  const beginOpen = () => {
+    pendingOpen?.abort();
+    const controller = new AbortController();
+    pendingOpen = controller;
+    return controller;
+  };
+  const openSaved = async (chart: SavedChart | undefined, origin: OpenSource = 'preview'): Promise<void> => {
+    const controller = beginOpen();
+    const { signal } = controller;
+    const startEpoch = epoch;
+    const isCurrent = () => !signal.aborted && epoch === startEpoch;
+    let reported = false;
+    const fail = (reason: OpenFailure, message = GENERIC_OPEN_NOTICE, type: 'warning' | 'error' = 'error') => {
+      if (reported) return;
+      reported = true;
+      reportFailure(origin, isCurrent() ? reason : 'canceled', message, type);
+    };
+    const current = () => {
+      if (isCurrent()) return true;
+      fail('canceled');
+      return false;
+    };
+    try {
+      if (!chart) {
+        fail(
+          'no_saved_chart',
+          `No saved chart on this conversation branch. Generate a chart, then press ${DDVIZ_TOGGLE_SHORTCUT_LABEL}.`,
+        );
+        return;
+      }
+      const { toolResult, profile } = chart;
+      if (!toolResult) {
+        fail('missing_result', MISSING_RESULT_NOTICE, 'warning');
+        return;
+      }
+      if (!profile?.orgUuid || !profile.domain) {
+        fail('missing_organization', MISSING_ORGANIZATION_NOTICE, 'warning');
+        return;
+      }
+      const resolveConnection = options.resolveConnection;
+      if (!resolveConnection) {
+        fail('connection_unavailable', CONNECTION_NOTICE);
+        return;
+      }
+      // Resolve outside the viz queue: a connection reset awaits that queue.
+      let connection: Awaited<ReturnType<typeof resolveConnection>>;
+      const timeout = AbortSignal.timeout(options.connectionTimeoutMs ?? OPEN_CONNECTION_TIMEOUT_MS);
+      const connectionSignal = AbortSignal.any([signal, timeout]);
+      try {
+        connection = await untilAborted(resolveConnection(connectionSignal), connectionSignal);
+      } catch {
+        if (!current()) return;
+        fail(timeout.aborted ? 'connection_timeout' : 'connection_unavailable', CONNECTION_NOTICE);
+        return;
+      }
+      if (!current()) return;
+      if (connection.orgUuid !== profile.orgUuid || connection.domain !== profile.domain) {
+        fail('organization_mismatch', organizationMismatchNotice(profile), 'warning');
+        return;
+      }
+      let support: SupportDiagnostics;
+      try {
+        support = await untilAborted(ensureSupport(), signal);
+      } catch {
+        if (current()) fail('unsupported_runtime');
+        return;
+      }
+      if (!current()) return;
+      if (Object.values(support).some((check) => check.state === 'fail')) {
+        fail('unsupported_runtime');
+        return;
+      }
+      await serialize(async () => {
+        if (!current()) return;
+        const selected = await ensureRuntime(connection.client);
+        try {
+          if (!current()) return;
+          await selected.client.open(toToolResultNotification(toolResult), signal);
+          if (current()) selected.established = true;
+        } finally {
+          // An unsuccessful bootstrap owns only its hidden runtime, never a later live chart.
+          if (runtime === selected && !selected.established) await closeCurrent();
+        }
+      });
+    } catch {
+      if (current()) fail('runtime_failed');
+    } finally {
+      if (pendingOpen === controller) pendingOpen = undefined;
+    }
+  };
+  const togglePanel = async (ctx: ExtensionContext): Promise<void> => {
+    if (!runtime?.established) {
+      let chart: SavedChart | undefined;
+      try {
+        chart = latestSavedChart(ctx);
+      } catch {
+        pendingOpen?.abort();
+        reportFailure(
+          'shortcut',
+          'history_unavailable',
+          'DDViz couldn’t read the conversation history to find a chart.',
+        );
+        return;
+      }
+      await openSaved(chart, 'shortcut');
+      return;
+    }
+    const controller = beginOpen();
+    const target = runtime;
+    const startEpoch = epoch;
+    try {
+      await serialize(async () => {
+        if (controller.signal.aborted || startEpoch !== epoch || target !== runtime) throw new Error('canceled');
+        await target.client.toggle(controller.signal);
+      });
+    } catch {
+      reportFailure(
+        'shortcut',
+        controller.signal.aborted || startEpoch !== epoch ? 'canceled' : 'toggle_failed',
+        'DDViz couldn’t toggle the interactive panel. Run /datadog ddviz for details.',
+      );
+    } finally {
+      if (pendingOpen === controller) pendingOpen = undefined;
+    }
+  };
+  pi.registerShortcut(DDVIZ_TOGGLE_SHORTCUT, {
+    description: 'Show Datadog visualization panel',
+    handler: async (ctx) => {
+      try {
+        await togglePanel(ctx);
+      } catch {
+        reportFailure('shortcut', 'runtime_failed');
+      }
+    },
+  });
+  // Session replacement (/new, /resume, reload) tears down the runtime like an org switch.
   pi.on('session_shutdown', async () => {
     log('[viz] session_shutdown — closing runtime');
+    notify = undefined;
     await reset();
   });
 
@@ -461,7 +616,7 @@ export const initVizRuntime = (
     subtools: Object.fromEntries(
       VIZ_TOOL_NAMES.map((name) => [
         name,
-        createSubtool(name, log, ensureSupport, getRuntime, togglePanel, isFullscreen),
+        createSubtool(name, log, ensureSupport, getRuntime, openSaved, isFullscreen),
       ]),
     ),
     reset,

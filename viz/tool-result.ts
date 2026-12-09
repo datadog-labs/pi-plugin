@@ -20,6 +20,17 @@ export const hasShowUIViewSpec = (result: CallToolResult): boolean => {
   return isRecord(namespace) && isRecord(namespace.view_spec);
 };
 
+/**
+ * Chart payloads that remain in a saved tool result's top-level structured
+ * content: a native Datadog data payload, or a carried show_ui ViewSpec.
+ */
+export const isRecognizableVizContent = (structuredContent: unknown): boolean => {
+  if (!isRecord(structuredContent)) return false;
+  if (structuredContent.version === 'datadog_data' && typeof structuredContent.source_tool === 'string') return true;
+  const carried = structuredContent['__datadog_show_ui'];
+  return isRecord(carried) && isRecord(carried.view_spec);
+};
+
 export const isRenderableVizResult = (toolName: string, result: CallToolResult): boolean => {
   if (toolName === SHOW_UI_TOOL_NAME) {
     return !result.isError && (Boolean(result.structuredContent) || hasShowUIViewSpec(result));

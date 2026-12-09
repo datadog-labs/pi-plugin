@@ -27,9 +27,12 @@ export type ConnectionClient = {
   close(): Promise<void>;
 };
 
+// A Personal or Service Access Token needs only DD_APPLICATION_KEY; an API
+// key pair adds DD_API_KEY. Hyphenated names, since some proxies (e.g. nginx
+// by default) drop header names containing underscores.
 export const environmentHeaders = (env: NodeJS.ProcessEnv = process.env): Record<string, string> | undefined =>
-  env.DD_API_KEY && env.DD_APPLICATION_KEY
-    ? { DD_API_KEY: env.DD_API_KEY, DD_APPLICATION_KEY: env.DD_APPLICATION_KEY }
+  env.DD_APPLICATION_KEY
+    ? { ...(env.DD_API_KEY && { 'dd-api-key': env.DD_API_KEY }), 'dd-application-key': env.DD_APPLICATION_KEY }
     : undefined;
 
 export const createConnectionClient = (
