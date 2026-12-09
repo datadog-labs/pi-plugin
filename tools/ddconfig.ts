@@ -61,7 +61,7 @@ export const createDdconfig = ({ connections }: ToolDeps) =>
           `Domain: ${profile.domain}`,
           `Status: ${status}`,
           `Organization UUID: ${profile.identity?.orgUuid ?? '(not verified yet)'}`,
-          `Auth: ${profile.auth.kind === 'oauth' ? 'OAuth' : 'API keys from environment'}`,
+          `Auth: ${profile.auth.kind === 'oauth' ? 'OAuth' : 'Token or keys from environment'}`,
           `Toolsets (${scope}): ${toolsets || '(server defaults)'}`,
           ...savedConnections(registry.profiles, profile.id),
           'Open /datadog to sign in or manage connections.',

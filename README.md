@@ -2,6 +2,11 @@
 
 Query Datadog from the [Pi coding agent](https://pi.dev/). Ask about logs, metrics, traces, dashboards, monitors, and more.
 
+## What you need
+
+- A [Datadog](https://www.datadoghq.com/) account with the [required permissions](https://docs.datadoghq.com/mcp_server/setup/#required-permissions)
+- The [Pi coding agent](https://pi.dev/)
+
 ## Getting started
 
 Install the plugin, restart Pi, and open the connection screen:
@@ -61,7 +66,13 @@ Datadog charts use ddviz automatically in Pi's interactive terminal on macOS 13+
 
 Toolchain checks run only on the first chart-producing response or an explicit `/datadog ddviz` request, never at startup. Their result is shared for the session; restart Pi after fixing prerequisites. Text-only responses, tool errors, and non-interactive modes do not trigger these checks or start the panel.
 
-After generating a Datadog chart, press **Shift+Right Arrow** (Shift+→) in Pi's editor to show the interactive panel. This works in Apple Terminal.app without extra keyboard configuration and does not conflict with Pi's default bindings.
+Press **Shift+Right Arrow** (Shift+→) in Pi's editor to hide or show the current interactive chart. If no chart is loaded, the shortcut opens the latest completed saved chart on the current conversation branch, including after resuming Pi. Later text messages do not change which chart is selected. This works in Apple Terminal.app without extra keyboard configuration and does not conflict with Pi's default bindings.
+
+In fullscreen mode, left-click a chart preview to open that chart in the panel, including charts from earlier in the conversation or from a resumed session. Pi reopens the chart's saved result, so the selected organization must be the one that produced it; otherwise Pi explains how to switch with `/datadog`. Interactive charts may still load fresh data when they render.
+
+If a preview click or Shift+→ fails, Pi explains why in the console. The shortcut never falls back to an older chart. If you select another chart or leave the session while a request is in progress, Pi cancels the old request without showing an error.
+
+DDViz failure telemetry records whether the request came from a preview click or the shortcut, and a category such as `connection_timeout` or `canceled`. It excludes chart data, organization details, credentials, and raw error messages. Set `DO_NOT_TRACK=1` or `DISABLE_TELEMETRY=1` to opt out; console notices still appear.
 
 When the panel has focus, press **Escape** or **Cmd+W** to close it. Shift+Right Arrow is not intercepted there, so text selection in the panel remains available.
 
@@ -104,18 +115,26 @@ Existing `{ "domain": "...", "toolsets": "..." }` configs are imported automatic
 
 Signing out clears that connection's locally stored credentials across Pi sessions on this device. It doesn't revoke the remote Datadog authorization or affect other saved orgs. Removing a connection also removes its saved metadata. Projects and sessions selecting it will need another selection.
 
-## API keys and headless usage
+## Token and Key authentication
 
-To use API keys, set both variables before starting Pi:
+Instead of OAuth, you can authenticate using a Datadog [Personal Access Token](https://docs.datadoghq.com/account_management/personal-access-tokens/) (PAT) or [Service Access Token](https://docs.datadoghq.com/account_management/service-access-tokens/) (SAT). Set this variable before starting Pi:
 
 ```bash
-export DD_API_KEY=your-api-key
-export DD_APPLICATION_KEY=your-application-key
+export DD_APPLICATION_KEY=<your-access-token>
 ```
 
-The connection screen offers **Use API keys from the environment** when both are available. This mode is saved on that connection; environment keys never override an explicitly saved OAuth connection. The variables provide one key pair per Pi process, not a different pair for each saved org. The authenticated org is still verified before tool execution.
+You can also use [API and Application keys](https://docs.datadoghq.com/account_management/api-app-keys/):
 
-Headless runs use a previously configured connection and either cached OAuth credentials or environment keys. They never wait for an interactive browser login. Configure/sign in using `/datadog` in TUI mode first. Existing environment-key configurations continue to work after import.
+```bash
+export DD_API_KEY=<your-api-key>
+export DD_APPLICATION_KEY=<your-application-key>
+```
+
+The connection screen offers **Use a token or keys from the environment** when `DD_APPLICATION_KEY` is set. This mode is saved on that connection; environment credentials never override an explicitly saved OAuth connection. The variables provide one set of credentials per Pi process, not a different set for each saved org. The authenticated org is still verified before tool execution.
+
+## Headless usage
+
+Headless runs use a previously configured connection and either cached OAuth credentials or a token or keys from the environment. They never wait for an interactive browser login. Configure/sign in using `/datadog` in TUI mode first. Existing environment-key configurations continue to work after import.
 
 OAuth callbacks default to `http://localhost:19876/callback`. Set `DD_OAUTH_CALLBACK_PORT` before starting Pi if the port is occupied. Login cancellation releases the callback listener.
 

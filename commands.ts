@@ -57,7 +57,7 @@ export const registerDatadogCommands = (
       }
       if (ctx.mode !== 'tui') {
         ctx.ui.notify(
-          'Use Pi TUI mode to sign in. Headless runs use saved connections or configured API keys.',
+          'Use Pi TUI mode to sign in. Headless runs use saved connections or a token or keys from the environment.',
           'error',
         );
         return;

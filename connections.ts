@@ -199,7 +199,9 @@ export class Connections {
     if (profile.auth.kind === 'oauth') auth = { kind: 'oauth', store: this.credentials(profile) };
     else {
       if (!this.headers)
-        throw new Error('Set DD_API_KEY and DD_APPLICATION_KEY before starting Pi for this connection.');
+        throw new Error(
+          'Set DD_APPLICATION_KEY (and DD_API_KEY, for API keys) before starting Pi for this connection.',
+        );
       auth = { kind: 'environment', headers: this.headers };
     }
     const client = this.makeClient(
@@ -382,7 +384,7 @@ export class Connections {
         };
         auth = { kind, store: memory, login };
       } else {
-        if (!this.headers) throw new Error('DD_API_KEY and DD_APPLICATION_KEY must both be set.');
+        if (!this.headers) throw new Error('DD_APPLICATION_KEY must be set (and DD_API_KEY, for API keys).');
         auth = { kind, headers: this.headers };
       }
       client = this.makeClient(
@@ -533,7 +535,7 @@ export class Connections {
       if (current.auth.kind === 'oauth') {
         const store = this.credentials(current);
         await store.lock(() => store.clear());
-      } else if (!remove) throw new Error('Unset the API key environment variables to sign out.');
+      } else if (!remove) throw new Error('Unset DD_APPLICATION_KEY and DD_API_KEY to sign out.');
       if (remove) {
         registry.profiles = registry.profiles.filter((entry) => entry.id !== profile.id);
         if (registry.defaultProfileId === profile.id) delete registry.defaultProfileId;

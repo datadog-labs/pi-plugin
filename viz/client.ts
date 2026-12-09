@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { ErrorCode, type CallToolRequestParams, type ContentBlock } from '@modelcontextprotocol/sdk/types.js';
 
 import type { McpClient } from '../mcp-client.js';
+import { untilAborted } from './abort.js';
 import {
   classifyMessage,
   type JsonRpcId,
@@ -98,6 +99,8 @@ export interface DdvizClientStatus {
 
 const stringifyError = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+const canceledError = (): Error => new Error('ddviz open was canceled');
+
 /** Notification the MCP app (iframe) emits once it is ready — see the mcp-app spec. */
 const INITIALIZED_NOTIFICATION = 'ui/notifications/initialized';
 
@@ -118,6 +121,13 @@ export class DdvizClient {
   private child: ChildProcessWithoutNullStreams | null = null;
   private spawnPromise: Promise<void> | null = null;
   private hasStarted = false;
+  /**
+   * Opening another chart or showing the panel again reuses the same DDViz viewer.
+   * After you switch Datadog organizations or start a new Pi session, the next chart
+   * opens in a fresh viewer. Each click or shortcut remembers its viewer generation
+   * so it sends commands only to the viewer it was meant for.
+   */
+  private ddvizProcessGeneration = 0;
   private lastError: string | undefined;
   private readonly requestHandlers = new Map<string, (params: unknown, id: unknown) => unknown>();
   private readonly pendingCommands = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
@@ -194,6 +204,26 @@ export class DdvizClient {
     }
   }
 
+  /**
+   * Present `notification` and then show the panel. Unlike `forward`, failures
+   * reject. Cancellation (`signal`) or shutdown stops the open before each
+   * submission: canceled work never submits its result or show, and work
+   * canceled after its result was submitted never submits show.
+   */
+  async open(notification: JsonRpcNotification, signal?: AbortSignal): Promise<void> {
+    const generationAtStart = this.ddvizProcessGeneration;
+    const ensureCurrent = (): void => {
+      if (signal?.aborted) throw canceledError();
+      if (generationAtStart !== this.ddvizProcessGeneration) throw new Error('ddviz client was shut down');
+    };
+    ensureCurrent();
+    await untilAborted(this.ensureRunning(), signal);
+    ensureCurrent();
+    await untilAborted(this.writeJsonRpc(notification), signal);
+    ensureCurrent();
+    await this.write({ command: 'show' });
+  }
+
   /** Show the ddviz panel. */
   async show(): Promise<void> {
     try {
@@ -215,13 +245,13 @@ export class DdvizClient {
   }
 
   /** Toggle the ddviz panel visibility. */
-  async toggle(): Promise<void> {
-    try {
-      await this.ensureRunning();
-      await this.write({ command: 'toggle' });
-    } catch (err) {
-      this.log(`[ddviz] toggle failed: ${stringifyError(err)}`);
-    }
+  async toggle(signal?: AbortSignal): Promise<void> {
+    const generationAtStart = this.ddvizProcessGeneration;
+    if (signal?.aborted) throw canceledError();
+    await untilAborted(this.ensureRunning(), signal);
+    if (signal?.aborted) throw canceledError();
+    if (generationAtStart !== this.ddvizProcessGeneration) throw new Error('ddviz client was shut down');
+    await untilAborted(this.write({ command: 'toggle' }), signal);
   }
 
   /**
@@ -259,6 +289,7 @@ export class DdvizClient {
    * and force-kills if it doesn't go away within a short window.
    */
   async shutdown(): Promise<void> {
+    this.ddvizProcessGeneration++;
     const child = this.child;
     this.child = null;
     if (!child) return;
@@ -285,19 +316,19 @@ export class DdvizClient {
   }
 
   private async ensureRunning(): Promise<void> {
+    // A child that is still starting is writable before its iframe is ready.
+    if (this.spawnPromise) return this.spawnPromise;
     if (this.isAlive()) return;
-    if (!this.spawnPromise) {
-      this.hasStarted = true;
-      this.lastError = undefined;
-      this.spawnPromise = this.spawnDdviz()
-        .catch((error: unknown) => {
-          this.lastError ??= stringifyError(error);
-          throw error;
-        })
-        .finally(() => {
-          this.spawnPromise = null;
-        });
-    }
+    this.hasStarted = true;
+    this.lastError = undefined;
+    this.spawnPromise = this.spawnDdviz()
+      .catch((error: unknown) => {
+        this.lastError ??= stringifyError(error);
+        throw error;
+      })
+      .finally(() => {
+        this.spawnPromise = null;
+      });
     await this.spawnPromise;
   }
 

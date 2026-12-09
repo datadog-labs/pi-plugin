@@ -154,7 +154,10 @@ const connect = async (
   }
   let kind = existing?.auth.kind;
   if (!kind && connections.hasEnvironmentKeys) {
-    const choice = await ctx.ui.select('Connect to Datadog', ['Browser sign-in', 'Use API keys from the environment']);
+    const choice = await ctx.ui.select('Connect to Datadog', [
+      'Browser sign-in',
+      'Use a token or keys from the environment',
+    ]);
     if (!choice) return false;
     kind = choice === 'Browser sign-in' ? 'oauth' : 'environment';
   }
@@ -163,7 +166,7 @@ const connect = async (
   const activate = !existing || connections.selection === existing.id;
   const result = await withConnectionProgress(
     ctx,
-    authKind === 'oauth' ? 'Complete Datadog sign-in in your browser…' : 'Verifying Datadog API keys…',
+    authKind === 'oauth' ? 'Complete Datadog sign-in in your browser…' : 'Verifying Datadog credentials…',
     async (signal) => {
       const profile = await connections.signIn(target, authKind, existing, signal);
       if (activate) await connections.select(profile.id, signal);
@@ -184,7 +187,7 @@ const details = async (connections: Connections, ctx: ExtensionCommandContext, p
     profileLabel(profile),
     profile.domain,
     identity ? `Organization: ${identity.orgName} (${identity.orgUuid})` : 'Organization not yet verified',
-    profile.auth.kind === 'oauth' ? 'Browser sign-in' : 'API keys from environment',
+    profile.auth.kind === 'oauth' ? 'Browser sign-in' : 'Token or keys from environment',
   ].join('\n');
   const choice = await ctx.ui.select(title, [
     'Use for this session',
