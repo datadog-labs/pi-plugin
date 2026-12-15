@@ -13,6 +13,7 @@ export const registerDatadogCommands = (
   pi: ExtensionAPI,
   deps: ToolDeps,
   viz: { getStatus(): Promise<LocalDdvizStatus> },
+  onConnectionChanged?: () => void,
 ): void => {
   const completions = [
     { value: 'toolsets', label: 'toolsets', description: 'Configure toolsets for the selected organization' },
@@ -66,7 +67,7 @@ export const registerDatadogCommands = (
       await ctx.waitForIdle();
       try {
         if (command === 'toolsets') {
-          const result = await runDdtoolsets(deps, { action: 'configure' }, ctx);
+          const result = await runDdtoolsets(deps, { action: 'configure' }, ctx, onConnectionChanged);
           ctx.ui.notify(
             result.content
               .filter((entry) => entry.type === 'text')
@@ -74,9 +75,10 @@ export const registerDatadogCommands = (
               .join('\n'),
             'info',
           );
-        } else if (['', 'setup', 'configure', 'config'].includes(command))
+        } else if (['', 'setup', 'configure', 'config'].includes(command)) {
           await manageConnections(deps.connections, ctx);
-        else {
+          onConnectionChanged?.();
+        } else {
           ctx.ui.notify(
             'Use /datadog to manage connections, /datadog toolsets to configure toolsets or /datadog ddviz to check visualization status. Setup and site changes now live in the connection screen.',
             'info',

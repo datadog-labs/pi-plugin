@@ -27,7 +27,7 @@ import WebKit
 struct Config {
 
   static let appName = "ddviz"
-  static let appVersion = "0.7.23"
+  static let appVersion = "0.7.24"
   static let pluginId = "pi-plugin"
   static let defaultWindowWidth = 610.0
   static let defaultWindowHeight = 400.0
@@ -64,6 +64,9 @@ struct Config {
   let appVersion: String
   let pluginId: String
   let debug: Bool
+  /// Test run (`DDVIZ_TEST=1`): appends `ddviz-test` to the WebView user agent so
+  /// the embedded app can tag its telemetry as test traffic.
+  let isTest: Bool
   /// Run the WebView without showing the panel (screenshot capture).
   let headless: Bool
   /// Data directory for runtime artifacts (log file, socket, lock).
@@ -90,7 +93,8 @@ struct Config {
   /// and is always nil when ``parentPID`` is.
   let parentBundleId: String?
   let panelPosition: PanelPosition
-  let presentation: Presentation
+  let hostPresentation: Presentation
+  var presentation: Presentation { headless ? .headless : hostPresentation }
   /// Transport selected via `DDVIZ_IPC`.
   let ipcMode: IPCMode
   /// Hook process passed via `DDVIZ_PARENT_PID`; Codex backends resolve to their connected CLIs.
@@ -107,6 +111,7 @@ struct Config {
   static func resolve() -> Config {
     let debug = env("DDVIZ_DEBUG") == "1"
     let headless = env("DDVIZ_HEADLESS") == "1"
+    let isTest = env("DDVIZ_TEST") == "1"
     // Mirrors the shell hooks' fallback (forward.sh, status.sh, enable.sh,
     // disable.sh all default to $HOME/.ddviz) so the daemon and the shell-side
     // enable/disable/status checks always agree on the marker file's location.
@@ -114,16 +119,11 @@ struct Config {
     let rootDir = URL(fileURLWithPath: CommandLine.arguments[0])
       .deletingLastPathComponent().path
 
-    // Headless never presents anything, whatever the host declares.
-    let presentation: Presentation
-    if headless {
-      presentation = .headless
-    } else {
-      switch env("DDVIZ_OPEN") {
-      case nil, "automatic": presentation = .automatic(menubar: env("DDVIZ_MENUBAR_CONTEXT") == "1")
-      case "on-demand": presentation = .onDemand
-      case let other?: fatalError("DDVIZ_OPEN must be 'automatic' or 'on-demand', got '\(other)'")
-      }
+    let hostPresentation: Presentation
+    switch env("DDVIZ_OPEN") {
+    case nil, "automatic": hostPresentation = .automatic(menubar: env("DDVIZ_MENUBAR_CONTEXT") == "1")
+    case "on-demand": hostPresentation = .onDemand
+    case let other?: fatalError("DDVIZ_OPEN must be 'automatic' or 'on-demand', got '\(other)'")
     }
 
     let ipcMode: IPCMode
@@ -189,6 +189,7 @@ struct Config {
       appVersion: appVersion,
       pluginId: pluginId,
       debug: debug,
+      isTest: isTest,
       headless: headless,
       dataDir: dataDir,
       rootDir: rootDir,
@@ -202,7 +203,7 @@ struct Config {
       jsHandlerName: jsHandlerName,
       parentBundleId: parentBundleId,
       panelPosition: panelPosition,
-      presentation: presentation,
+      hostPresentation: hostPresentation,
       ipcMode: ipcMode,
       parentPID: parentPID,
       parentIsCodex: env("DDVIZ_PARENT_KIND") == "codex",
@@ -1172,7 +1173,8 @@ enum WebViewBridge {
     let wkConfig = WKWebViewConfiguration()
     wkConfig.websiteDataStore = .nonPersistent()
     wkConfig.userContentController.add(messageHandler, name: config.jsHandlerName)
-    wkConfig.applicationNameForUserAgent = "\(config.appName)/\(config.appVersion) (\(config.pluginId))"
+    wkConfig.applicationNameForUserAgent =
+      "\(config.appName)/\(config.appVersion) (\(config.pluginId))" + (config.isTest ? " ddviz-test" : "")
 
     let webView = WKWebView(frame: frame, configuration: wkConfig)
     webView.autoresizingMask = [.width, .height]
@@ -1201,6 +1203,7 @@ enum WebViewBridge {
         ("FRAME_SRC", config.frameSrc),
         ("DEBUG", config.debug ? "true" : "false"),
         ("HEADLESS", config.headless ? "true" : "false"),
+        ("ON_DEMAND", config.hostPresentation == .onDemand ? "true" : "false"),
         ("CSP_FRAME_SRC", config.cspFrameSrc),
         ("TRUSTED_DOMAIN_SUFFIXES", jsonArray(config.trustedDomainSuffixes)),
         ("CSP_NONCE", config.cspNonce),
@@ -2501,7 +2504,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     initializationDeadline = deadline
     DispatchQueue.main.asyncAfter(deadline: .now() + 15, execute: deadline)
 
-    if config.ipcMode == .hooks {
+    if config.ipcMode == .hooks, case .automatic = config.hostPresentation {
       watchDisabledPreference()
     }
 

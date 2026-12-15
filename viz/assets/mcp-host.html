@@ -59,6 +59,7 @@
 
       const DEBUG = {{DEBUG}};
       const HEADLESS = {{HEADLESS}};
+      const ON_DEMAND = {{ON_DEMAND}};
       // Bidirectional transport (stdio) gates host capabilities that need a
       // reply path back to the iframe. Unidirectional (hooks) leaves them off.
       const BIDIRECTIONAL = {{BIDIRECTIONAL}};
@@ -171,6 +172,10 @@
       // ── Host Context ──
 
       function getHostContext() {
+          const presentation = {
+              ...(HEADLESS ? { hideChrome: true } : {}),
+              ...(ON_DEMAND ? { hideToolHistory: true } : {}),
+          };
           return {
               ...(toolInfo ? { toolInfo: toolInfo } : {}),
               theme: theme,
@@ -187,8 +192,7 @@
                 bottom: 0
               },
               platform: 'desktop',
-              // dataviz-mcp-ui reads this from the initial host context for snapshot rendering.
-              ...(HEADLESS ? { 'datadog/presentation': { hideChrome: true } } : {}),
+              ...(Object.keys(presentation).length > 0 ? { 'datadog/presentation': presentation } : {}),
           };
       }
 

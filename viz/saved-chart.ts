@@ -62,7 +62,7 @@ export const latestSavedChart = (ctx: ExtensionContext): SavedChart | undefined 
     if (
       entry.type !== 'message' ||
       entry.message.role !== 'toolResult' ||
-      entry.message.toolName !== 'datadog' ||
+      (entry.message.toolName !== 'datadog' && !entry.message.toolName.startsWith('mcp__datadog__')) ||
       entry.message.isError
     )
       continue;
