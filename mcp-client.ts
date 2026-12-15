@@ -122,7 +122,23 @@ export const createConnectionClient = (
   return {
     authMode: auth.kind === 'oauth' ? 'oauth' : 'apiKey',
     identity: (signal) => run(async () => identity!, signal),
-    listTools: (signal) => run(async (current) => (await current.listTools({}, { signal })).tools, signal),
+    listTools: (signal) =>
+      run(async (current) => {
+        const tools: Tool[] = [];
+        const seenCursors = new Set<string>();
+        let cursor: string | undefined;
+        // `@modelcontextprotocol/sdk`'s `Client.listTools()` clears and repopulates its private
+        // output-validator / task-tool caches on each page, so multi-page catalogs only keep
+        // SDK-side output validation for the last page (`cacheToolMetadata` is private in SDK types).
+        for (;;) {
+          const page = await current.listTools(cursor ? { cursor } : {}, { signal });
+          tools.push(...page.tools);
+          if (!page.nextCursor || seenCursors.has(page.nextCursor)) break;
+          seenCursors.add(page.nextCursor);
+          cursor = page.nextCursor;
+        }
+        return tools;
+      }, signal),
     instructions: (signal) => run(async (current) => current.getInstructions(), signal),
     readResource: (uri, signal) => run((current) => current.readResource({ uri }, { signal }), signal),
     callTool: (name, args, signal) =>

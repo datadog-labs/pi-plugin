@@ -15,6 +15,9 @@ import type { Connections } from '../connections.js';
 
 export type ToolDeps = { connections: Connections };
 
+export const formatOrganizationBanner = (target: { label: string; domain: string; orgUuid: string }): string =>
+  `Datadog organization: ${target.label} (${target.orgUuid}) · ${target.domain}`;
+
 export interface ProxyToolCatalogEntry {
   name: string;
   description: string;

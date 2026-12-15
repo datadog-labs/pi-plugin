@@ -8,7 +8,7 @@ import { profileLabel } from '../config.js';
 import { errorMessage } from '../connection-errors.js';
 import { lines } from '#shared/text';
 
-import { proxyParameters } from './types.js';
+import { formatOrganizationBanner, proxyParameters } from './types.js';
 import type { ProxyDetails, ProxyToolResult, SubtoolConfig, ToolDeps } from './types.js';
 
 // Optional per-tool overrides, keyed by upstream Datadog tool name. Partial so a
@@ -195,10 +195,7 @@ export const createDatadogProxy = (
         };
         return {
           ...outcome,
-          content: [
-            { type: 'text', text: `Datadog organization: ${target.label} (${target.orgUuid}) · ${target.domain}` },
-            ...outcome.content,
-          ],
+          content: [{ type: 'text', text: formatOrganizationBanner(target) }, ...outcome.content],
           details: { ...outcome.details, profile: target },
         };
       } catch (error) {

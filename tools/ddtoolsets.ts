@@ -24,6 +24,22 @@ export type DdtoolsetsDetails =
 
 export type DdtoolsetsResult = AgentToolResult<DdtoolsetsDetails>;
 
+const ddtoolsetsOutputSchema = Type.Object({
+  state: Type.Union([
+    Type.Literal('not-setup'),
+    Type.Literal('not-tui'),
+    Type.Literal('error'),
+    Type.Literal('cancelled'),
+    Type.Literal('updated'),
+    Type.Literal('list'),
+    Type.Literal('rejected'),
+  ]),
+  toolsets: Type.Array(Type.String()),
+  profile: Type.Optional(Type.String()),
+  scope: Type.Optional(Type.Union([Type.Literal('project'), Type.Literal('profile')])),
+  message: Type.Optional(Type.String()),
+});
+
 // Computes the next toolset list. Returns a string to short-circuit with an
 // error message, or an array with the new toolsets. `force` gates removal of
 // the core toolset because it's the foundation for most Datadog workflows.
@@ -72,31 +88,32 @@ export const runDdtoolsets = async (
   { connections }: ToolDeps,
   params: DdtoolsetsParams,
   ctx: ExtensionContext,
+  onChanged?: () => void,
 ): Promise<DdtoolsetsResult> => {
   const selected = await connections.current();
   if (!selected) {
+    const message = 'The Datadog MCP server has not been set up. Open /datadog to connect.';
     return {
-      content: [{ type: 'text', text: 'The Datadog MCP server has not been set up. Open /datadog to connect.' }],
+      content: [{ type: 'text', text: message }],
+      structuredContent: { state: 'not-setup', toolsets: [], message },
       details: { state: 'not-setup' },
     };
   }
 
   const current = parseToolsetList(selected.toolsets);
+  const label = profileLabel(selected.profile);
   const action: ToolsetAction = params.action ?? 'list';
 
   if (action === 'configure') {
     if (ctx.mode !== 'tui') {
+      const message = lines(
+        'The interactive Datadog toolset picker is only available in Pi TUI mode.',
+        '',
+        'Use ddtoolsets with action "list", "enable", "disable", or "reset" in this mode.',
+      );
       return {
-        content: [
-          {
-            type: 'text',
-            text: lines(
-              'The interactive Datadog toolset picker is only available in Pi TUI mode.',
-              '',
-              'Use ddtoolsets with action "list", "enable", "disable", or "reset" in this mode.',
-            ),
-          },
-        ],
+        content: [{ type: 'text', text: message }],
+        structuredContent: { state: 'not-tui', toolsets: current, profile: label, scope: selected.scope, message },
         details: { state: 'not-tui' },
       };
     }
@@ -106,86 +123,87 @@ export const runDdtoolsets = async (
       const { client } = await connections.connection(ctx.signal);
       catalog = await readToolsetCatalog(client);
     } catch (error) {
+      const message = lines(
+        `Failed to load Datadog MCP toolsets: ${errorMessage(error)}`,
+        '',
+        'The server may be configured but not responding. Use ddconfig with action "check" to diagnose issues. Open /datadog if sign-in is required.',
+      );
       return {
-        content: [
-          {
-            type: 'text',
-            text: lines(
-              `Failed to load Datadog MCP toolsets: ${errorMessage(error)}`,
-              '',
-              'The server may be configured but not responding. Use ddconfig with action "check" to diagnose issues. Open /datadog if sign-in is required.',
-            ),
-          },
-        ],
+        content: [{ type: 'text', text: message }],
+        structuredContent: { state: 'error', toolsets: current, profile: label, scope: selected.scope, message },
+        isError: true,
         details: { state: 'error' },
       };
     }
 
     const nextToolsets = await pickToolsets(ctx, catalog, selected.toolsets);
     if (nextToolsets === undefined || nextToolsets === null) {
+      const message = 'Toolset configuration unchanged.';
       return {
-        content: [{ type: 'text', text: 'Toolset configuration unchanged.' }],
+        content: [{ type: 'text', text: message }],
+        structuredContent: { state: 'cancelled', toolsets: current, profile: label, scope: selected.scope, message },
         details: { state: 'cancelled', toolsets: current },
       };
     }
 
     await connections.setToolsets(selected, nextToolsets);
+    onChanged?.();
     const next = parseToolsetList(nextToolsets);
-
+    const message = lines(
+      `Toolsets updated: ${formatToolsetList(next)}`,
+      '',
+      'The next Datadog tool call will use the updated toolsets.',
+    );
     return {
-      content: [
-        {
-          type: 'text',
-          text: lines(
-            `Toolsets updated: ${formatToolsetList(next)}`,
-            '',
-            'The next Datadog tool call will use the updated toolsets.',
-          ),
-        },
-      ],
+      content: [{ type: 'text', text: message }],
+      structuredContent: { state: 'updated', toolsets: next, profile: label, scope: selected.scope, message },
       details: { state: 'updated', toolsets: next },
     };
   }
 
   if (action === 'list') {
+    const message = lines(
+      `Datadog toolsets for ${label} (${selected.scope}):`,
+      current.length > 0 ? `  Enabled: ${current.join(', ')}` : '  Using server defaults',
+      '',
+      'Available actions:',
+      '  - ddtoolsets with action "enable" and toolsets "name1,name2" to enable toolsets',
+      '  - ddtoolsets with action "enable" and toolsets "all" to enable every generally available toolset',
+      '  - ddtoolsets with action "disable" and toolsets "name1,name2" to disable toolsets',
+      '  - ddtoolsets with action "reset" to revert to server defaults',
+      '  - ddtoolsets with action "configure" in Pi TUI mode to open an interactive picker',
+    );
     return {
-      content: [
-        {
-          type: 'text',
-          text: lines(
-            `Datadog toolsets for ${profileLabel(selected.profile)} (${selected.scope}):`,
-            current.length > 0 ? `  Enabled: ${current.join(', ')}` : '  Using server defaults',
-            '',
-            'Available actions:',
-            '  - ddtoolsets with action "enable" and toolsets "name1,name2" to enable toolsets',
-            '  - ddtoolsets with action "enable" and toolsets "all" to enable every generally available toolset',
-            '  - ddtoolsets with action "disable" and toolsets "name1,name2" to disable toolsets',
-            '  - ddtoolsets with action "reset" to revert to server defaults',
-            '  - ddtoolsets with action "configure" in Pi TUI mode to open an interactive picker',
-          ),
-        },
-      ],
+      content: [{ type: 'text', text: message }],
+      structuredContent: { state: 'list', toolsets: current, profile: label, scope: selected.scope },
       details: { state: 'list', toolsets: current },
     };
   }
 
   const next = computeNewToolsets(action, current, params.toolsets, params.force ?? false);
   if (typeof next === 'string') {
-    return { content: [{ type: 'text', text: next }], details: { state: 'rejected' } };
+    return {
+      content: [{ type: 'text', text: next }],
+      structuredContent: { state: 'rejected', toolsets: current, profile: label, scope: selected.scope, message: next },
+      details: { state: 'rejected' },
+    };
   }
 
   const newToolsets = next.join(',');
   await connections.setToolsets(selected, newToolsets);
+  onChanged?.();
 
-  const label =
+  const statusLine =
     action === 'reset' ? 'Toolsets reset to server defaults.' : `Toolsets updated: ${formatToolsetList(next)}`;
+  const message = lines(statusLine, '', 'The next Datadog tool call will use the updated toolsets.');
   return {
-    content: [{ type: 'text', text: lines(label, '', 'The next Datadog tool call will use the updated toolsets.') }],
+    content: [{ type: 'text', text: message }],
+    structuredContent: { state: 'updated', toolsets: next, profile: label, scope: selected.scope, message: statusLine },
     details: { state: 'updated', toolsets: next },
   };
 };
 
-export const createDdtoolsets = (deps: ToolDeps) =>
+export const createDdtoolsets = (deps: ToolDeps, onChanged?: () => void) =>
   defineTool({
     name: 'ddtoolsets',
     label: 'Datadog Toolsets',
@@ -215,8 +233,9 @@ export const createDdtoolsets = (deps: ToolDeps) =>
       ),
       force: Type.Optional(Type.Boolean({ description: 'Set to true to confirm removing the core toolset.' })),
     }),
+    outputSchema: ddtoolsetsOutputSchema,
     async execute(...args): Promise<DdtoolsetsResult> {
       const [, params, , , ctx] = args;
-      return runDdtoolsets(deps, params, ctx);
+      return runDdtoolsets(deps, params, ctx, onChanged);
     },
   });

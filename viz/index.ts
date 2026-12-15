@@ -21,10 +21,9 @@ import { isRenderableVizResult, SHOW_UI_TOOL_NAME, VIZ_TOOL_NAMES } from './tool
 import { checkActivation, checkSupportDiagnostics, type SupportDiagnostics } from './compat.js';
 import { readLocalDdvizStatus, makeStatusProbes, type LocalDdvizStatus } from './status.js';
 
-import type { JsonRpcNotification } from './jsonrpc2.js';
+import { snapshotWhenQuiet, untilAborted, type JsonRpcNotification } from './stdio/client.js';
 import { savedChart, latestSavedChart, isValidScreenshot, type SavedChart } from './saved-chart.js';
 import { reportOpenFailure, type OpenFailure, type OpenSource } from './telemetry.js';
-import { untilAborted } from './abort.js';
 
 // Keyboard shortcut to show the Datadog visualization panel.
 export const DDVIZ_TOGGLE_SHORTCUT = 'shift+right';
@@ -41,10 +40,6 @@ interface VizSubtoolData {
   screenshot?: ScreenshotResult;
 }
 
-/** Required window of request silence before snapshotting. */
-const SCREENSHOT_QUIET_MS = 3_000;
-/** Screenshot capture timeout. */
-const SCREENSHOT_TIMEOUT_MS = 10_000;
 // Shut down the headless client after this many ms of queue inactivity.
 const IDLE_SHUTDOWN_MS = 30_000;
 
@@ -146,12 +141,8 @@ class ScreenshotQueue {
       this.log('[screenshot-queue] forwarding payload...');
       await this.headless.forward(entry.payload);
 
-      this.log('[screenshot-queue] waiting for quiescence...');
-      await this.headless.waitForQuiescence(SCREENSHOT_QUIET_MS);
-
-      this.log('[screenshot-queue] capturing...');
-      const screenshot = await this.headless.screenshot(SCREENSHOT_TIMEOUT_MS);
-      entry.resolve(screenshot);
+      this.log('[screenshot-queue] capturing after quiescence...');
+      entry.resolve(await snapshotWhenQuiet(this.headless));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log(`[screenshot-queue] error: ${msg}`);
