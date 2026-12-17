@@ -1,13 +1,19 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache-2.0 License.
 // This product includes software developed at Datadog (https://www.datadoghq.com/) Copyright 2026 Datadog, Inc.
 
-import { BorderedLoader, DynamicBorder, type ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
+import {
+  BorderedLoader,
+  DynamicBorder,
+  LoginDialogComponent,
+  type ExtensionCommandContext,
+  type Theme,
+} from '@earendil-works/pi-coding-agent';
 import { Container, Input, Key, matchesKey, SelectList, Text, truncateToWidth } from '@earendil-works/pi-tui';
-import type { SelectItem } from '@earendil-works/pi-tui';
+import type { Component, SelectItem, TUI } from '@earendil-works/pi-tui';
 import { isKnownDomain } from '#shared/site';
 import { profileLabel, type Profile } from '../config.js';
 import { errorMessage, SignInRequired } from '../connection-errors.js';
-import type { Connections } from '../connections.js';
+import type { Connections, SignInHooks } from '../connections.js';
 import { fuzzyFilterByText } from '../toolsets.js';
 import { pickDatadogSite } from './tui.js';
 import { resolveSiteToDomain } from '#shared/site';
@@ -15,25 +21,26 @@ import { runDdtoolsets } from './ddtoolsets.js';
 
 // Wait for cancellation cleanup before restoring the menu. Otherwise a second
 // login could race a still-running first attempt and its callback listener.
-export const withConnectionProgress = async <T>(
+const withCancellableUi = async <T>(
   ctx: ExtensionCommandContext,
-  message: string,
-  operation: (signal: AbortSignal) => Promise<T>,
+  setup: (
+    tui: TUI,
+    theme: Theme,
+  ) => { component: Component & { dispose?(): void }; signal: AbortSignal; run: (signal: AbortSignal) => Promise<T> },
 ): Promise<{ ok: true; value: T } | { ok: false }> => {
   const result = await ctx.ui.custom<{ ok: true; value: T } | { ok: false; error?: unknown }>(
     (tui, theme, _keys, done) => {
-      const loader = new BorderedLoader(tui, theme, message);
+      const { component, signal: componentSignal, run } = setup(tui, theme);
       const disposal = new AbortController();
-      const signal = AbortSignal.any([loader.signal, disposal.signal]);
-      const dispose = loader.dispose.bind(loader);
-      loader.dispose = () => {
-        disposal.abort();
-        dispose();
-      };
-      loader.onAbort = () => {
-        /* loader.signal is aborted; operation owns cleanup */
-      };
-      void operation(signal).then(
+      const signal = AbortSignal.any([componentSignal, disposal.signal]);
+      const previousDispose = component.dispose?.bind(component);
+      const disposable = Object.assign(component, {
+        dispose: () => {
+          disposal.abort();
+          previousDispose?.();
+        },
+      });
+      void run(signal).then(
         (value) => {
           done({ ok: true, value });
         },
@@ -41,12 +48,85 @@ export const withConnectionProgress = async <T>(
           done({ ok: false, error: signal.aborted ? undefined : error });
         },
       );
-      return loader;
+      return disposable;
     },
   );
   if (!result.ok && result.error) ctx.ui.notify(errorMessage(result.error), 'error');
   return result;
 };
+
+export const withConnectionProgress = <T>(
+  ctx: ExtensionCommandContext,
+  message: string,
+  operation: (signal: AbortSignal) => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false }> =>
+  withCancellableUi(ctx, (tui, theme) => {
+    const loader = new BorderedLoader(tui, theme, message);
+    loader.onAbort = () => {
+      /* loader.signal is aborted; operation owns cleanup */
+    };
+    return { component: loader, signal: loader.signal, run: operation };
+  });
+
+// Reuses Pi's built-in LoginDialogComponent so browser launch goes through Pi's
+// native openBrowser (PATH `xdg-open` on Linux, preserving workspace shims),
+// shows the sign-in URL with copy/hyperlink support, and accepts a pasted
+// redirect URL when running over SSH or without loopback forwarding.
+export const withOAuthSignIn = <T>(
+  ctx: ExtensionCommandContext,
+  title: string,
+  operation: (signal: AbortSignal, hooks: SignInHooks) => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false }> =>
+  withCancellableUi(ctx, (tui) => {
+    const dialog = new LoginDialogComponent(
+      tui,
+      'datadog',
+      () => {
+        /* dialog.signal is aborted; wait for operation cleanup before calling done */
+      },
+      'Datadog',
+      title,
+    );
+    dialog.showWaiting('Starting Datadog sign-in…');
+    return {
+      component: dialog,
+      signal: dialog.signal,
+      run: (signal) => {
+        let codeReceived = false;
+        const isDone = (): boolean => signal.aborted || codeReceived;
+        const hooks: SignInHooks = {
+          onAuthorizationUrl: (url, submitRedirectUrl) => {
+            if (signal.aborted) return;
+            dialog.showAuth(url.toString());
+            void (async () => {
+              while (!isDone()) {
+                let pasted: string;
+                try {
+                  pasted = await dialog.showManualInput(
+                    'If the browser is on another machine, paste the redirect URL from its address bar:',
+                  );
+                } catch {
+                  return;
+                }
+                if (isDone()) return;
+                try {
+                  submitRedirectUrl(pasted);
+                  return;
+                } catch (error) {
+                  dialog.showProgress(errorMessage(error));
+                }
+              }
+            })();
+          },
+          onCodeReceived: () => {
+            codeReceived = true;
+            if (!signal.aborted) dialog.showProgress('Authorization received. Verifying Datadog organization…');
+          },
+        };
+        return operation(signal, hooks);
+      },
+    };
+  });
 
 type Choice = { action: 'select' | 'details'; id: string } | { action: 'add' };
 
@@ -164,15 +244,19 @@ const connect = async (
   const authKind = kind ?? 'oauth';
   const target = domain;
   const activate = !existing || connections.selection === existing.id;
-  const result = await withConnectionProgress(
-    ctx,
-    authKind === 'oauth' ? 'Complete Datadog sign-in in your browser…' : 'Verifying Datadog credentials…',
-    async (signal) => {
-      const profile = await connections.signIn(target, authKind, existing, signal);
-      if (activate) await connections.select(profile.id, signal);
-      return profile;
-    },
-  );
+  const run = async (signal: AbortSignal, hooks?: SignInHooks) => {
+    const profile = await connections.signIn(target, authKind, existing, signal, hooks);
+    if (activate) await connections.select(profile.id, signal);
+    return profile;
+  };
+  const result =
+    authKind === 'oauth'
+      ? await withOAuthSignIn(
+          ctx,
+          existing ? `Sign in to ${profileLabel(existing)}` : `Sign in to Datadog (${target})`,
+          run,
+        )
+      : await withConnectionProgress(ctx, 'Verifying Datadog credentials…', run);
   if (!result.ok) return false;
   ctx.ui.notify(
     `${activate ? 'Connected' : 'Signed in'} to ${profileLabel(result.value)} · ${result.value.domain}`,

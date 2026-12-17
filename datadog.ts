@@ -13,7 +13,7 @@ import { createDatadogProxy } from './tools/proxy.js';
 import { initVizRuntime } from './viz/index.js';
 import { makeConnectionBuilder } from '#shared/url';
 
-const PLUGIN_VERSION = '0.7.24';
+const PLUGIN_VERSION = '0.7.25';
 const PLUGIN_ID = 'pi-plugin';
 const MCP_FILE = 'datadog.json';
 const MCP_ENABLED_TOOLSETS = 'core,visualizations';

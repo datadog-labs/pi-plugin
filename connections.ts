@@ -33,6 +33,10 @@ export type SelectedConnection = {
   sessionVersion: number;
 };
 export type VerifiedConnection = SelectedConnection & { client: ConnectionClient; identity: OrgIdentity };
+export type SignInHooks = {
+  onAuthorizationUrl?: (url: URL, submitRedirectUrl: (raw: string) => void) => void;
+  onCodeReceived?: () => void;
+};
 export type ConnectionOptions = {
   cwd: string;
   globalDir: string;
@@ -351,6 +355,7 @@ export class Connections {
     kind: 'oauth' | 'environment',
     existing?: Profile,
     signal?: AbortSignal,
+    hooks?: SignInHooks,
   ): Promise<Profile> {
     if (this.signingIn) throw new Error('A Datadog sign-in is already in progress.');
     if (!isBareHostname(domain) || (existing && existing.domain !== domain))
@@ -375,14 +380,23 @@ export class Connections {
       if (!existing) await this.verifyUnboundProfiles(domain, signal);
       let auth: ConnectionAuth;
       if (kind === 'oauth') {
-        login = await (this.options.login ?? startLoginCallback)(signal);
-        const browserOpen = login.open.bind(login);
+        // Callers own browser launch via SignInHooks (Pi's LoginDialogComponent.showAuth).
+        login = await (this.options.login ?? startLoginCallback)(signal, undefined, () => undefined);
+        const activeLogin = login;
+        void activeLogin.code.then(
+          () => hooks?.onCodeReceived?.(),
+          () => undefined,
+        );
+        const browserOpen = activeLogin.open.bind(activeLogin);
         const expected = existing?.identity;
-        login.open = async (url) => {
+        activeLogin.open = async (url) => {
           if (expected) url.searchParams.set('dd_oid', expected.orgUuid);
+          hooks?.onAuthorizationUrl?.(url, (raw) => {
+            activeLogin.submitRedirectUrl(raw);
+          });
           await browserOpen(url);
         };
-        auth = { kind, store: memory, login };
+        auth = { kind, store: memory, login: activeLogin };
       } else {
         if (!this.headers) throw new Error('DD_APPLICATION_KEY must be set (and DD_API_KEY, for API keys).');
         auth = { kind, headers: this.headers };

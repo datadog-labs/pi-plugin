@@ -2,6 +2,13 @@
 
 Query Datadog from the [Pi coding agent](https://pi.dev/). Ask about logs, metrics, traces, dashboards, monitors, and more.
 
+## Features
+
+- **Multi-org connections and live switching** — connect multiple Datadog orgs (including on the same site) through `/datadog`, keep credentials isolated per org, verify `datadog://mcp/whoami` before executing tools, and let the agent switch between saved orgs mid-prompt via `ddconfig` without editing config or restarting Pi.
+- **Live toolset configuration** — toggle between server defaults, all GA toolsets, or preview toolsets per org or per project via `/datadog toolsets`, or let the agent reconfigure toolsets on the fly with `ddtoolsets` without bouncing your session.
+- **Native Pi codemode and `tool_search` integration** — automatically detects Pi 1.9+/1.10+ codemode (and `tool_search`) and exposes Datadog tools under the `mcp__datadog` namespace with pending-namespace background sync, falling back to a single low-token `datadog` proxy tool when codemode isn't active.
+- **Interactive Datadog visualizations (MCP Apps)** — renders Datadog charts and widgets locally in Pi's terminal on macOS via `ddviz`, with clickable previews and a `Shift+→` panel.
+
 ## What you need
 
 - A [Datadog](https://www.datadoghq.com/) account with the [required permissions](https://docs.datadoghq.com/mcp_server/setup/#required-permissions)
@@ -21,6 +28,8 @@ pi install npm:@datadog/pi-plugin
 
 Choose your Datadog site and complete browser sign-in. Pi verifies the organization and saves the connection. There's no profile name or default-setting step: your first connection becomes the default automatically.
 
+On Linux — including remote workspaces — sign-in runs `xdg-open` from `PATH` so browser- and port-forwarding shims work out of the box. The sign-in dialog also shows the authorization URL (clickable and copyable) alongside an input box where you can paste the redirect URL from your browser's address bar if your browser is on another machine or loopback forwarding isn't available.
+
 Then ask a Datadog question:
 
 ```text
@@ -28,6 +37,8 @@ Show me error logs for the checkout service from the last hour.
 ```
 
 Credentials are reused across projects, and tokens refresh silently. Ordinary queries never launch browser sign-in. If authorization expires or is revoked, open `/datadog` and choose **Sign in again**.
+
+If you already have a `datadog` server configured in `~/.pi/agent/mcp.json` (or `.pi/mcp.json`), remove it or set `"enabled": false` so you don't end up with two separate Datadog sign-ins (`/mcp` and `/datadog`). When both are active, the plugin detects the collision and falls back to its `datadog` proxy tool instead of registering `mcp__datadog` in codemode.
 
 ## One organization or several
 
@@ -50,9 +61,13 @@ Switching doesn't erase earlier results from the conversation. Use separate Pi s
 
 Use `/datadog toolsets`, or the connection screen, to configure toolsets for the selected organization. The existing searchable picker supports server defaults, all generally available toolsets, and explicitly selected preview toolsets.
 
-The agent has three tools:
+How the agent reaches Datadog tools depends on your Pi setup:
 
-- `datadog` discovers and invokes MCP tools for the selected organization.
+- On Pi 1.9+ with `codemode` or `tool_search` enabled (and no conflicting `datadog` server in `mcp.json`), upstream Datadog tools are exposed directly under the `mcp__datadog` namespace (alias `datadog`), and visualization tools (`show_ui`, `get_widget`, `visualize_tabular_data`) stay directly callable so Pi renders interactive previews. On Pi 1.10+, catalog sync registers a pending namespace so unrelated scripts aren't delayed while Datadog connects.
+- Otherwise — or when an external `datadog` server is already configured in `mcp.json` — the plugin exposes a single `datadog` proxy tool that lazily discovers and invokes upstream MCP tools for the selected organization.
+
+In both modes, the agent also has two management tools:
+
 - `ddconfig` reports saved connection state; its `check` action probes the server without starting interactive sign-in, and its `switch` action moves the session to another saved connection, so the agent can compare orgs in one prompt.
 - `ddtoolsets` manages toolsets for the selected connection.
 
@@ -136,7 +151,7 @@ The connection screen offers **Use a token or keys from the environment** when `
 
 Headless runs use a previously configured connection and either cached OAuth credentials or a token or keys from the environment. They never wait for an interactive browser login. Configure/sign in using `/datadog` in TUI mode first. Existing environment-key configurations continue to work after import.
 
-OAuth callbacks default to `http://localhost:19876/callback`. Set `DD_OAUTH_CALLBACK_PORT` before starting Pi if the port is occupied. Login cancellation releases the callback listener.
+OAuth callbacks try `http://localhost:19876/callback` first and fall back to an ephemeral loopback port if `19876` is already in use. Set `DD_OAUTH_CALLBACK_PORT` before starting Pi if you want to pin a specific port (for example, for a manual `ssh -L` port forward). Login cancellation releases the callback listener.
 
 ## Security boundaries
 
