@@ -1,6 +1,6 @@
 {
   "name": "@datadog/pi-plugin",
-  "version": "0.7.24",
+  "version": "0.7.25",
   "description": "Use Datadog directly in the Pi coding agent through a preconfigured Datadog MCP server. Query logs, metrics, traces, dashboards, and more through natural conversation.",
   "main": "datadog.ts",
   "type": "module",
@@ -39,7 +39,6 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
-    "open": "^11.0.4",
     "proper-lockfile": "^4.1.2"
   },
   "peerDependencies": {
